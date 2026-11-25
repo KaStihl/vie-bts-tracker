@@ -166,3 +166,71 @@ def test_page_parser_finds_the_total_with_data_year():
             "625,742 passengers.</p>")
     out = parse_cumulative_page(html, "https://example/")
     assert [(o["data_year"], o["through_month"], o["passengers"]) for o in out] == [(2026, 9, 3_693_231)]
+
+
+# --- releases whose monthly figure is below the first paragraph (11 Nov 2026) -------------------
+from datetime import date
+
+from scraper.bts_scraper import items_needing_full_article, listing_items, parse_article
+
+LISTING_HTML = """
+<ul>
+<li class="news-list-item"><h2 class="news-list-title">
+  <a href="/en/airport/press/latest-news/passenger-traffic-at-bratislava-airport-doubles-in-october-2026/"
+     class="news-list-title-link">Passenger Traffic at Bratislava Airport Doubles in October 2026</a></h2>
+  <div class="news-list-content"><div class="news-list-introduction"><p><span class="news-list-date">11. 11. 2026</span>
+  – Ten months, ten historic records. Bratislava Airport has continued to break passenger traffic records every
+  month since the beginning of 2026. Each of the first ten months of the year has recorded the highest passenger
+  volume for that particular month in the airport’s 75-year history.
+  <a href="/en/airport/press/latest-news/passenger-traffic-at-bratislava-airport-doubles-in-october-2026/">More...</a></p></div></div></li>
+<li class="news-list-item"><h2 class="news-list-title">
+  <a href="/en/airport/press/latest-news/bratislava-airport-handles-record-37-million/" class="news-list-title-link">Record 3.7 million</a></h2>
+  <div class="news-list-content"><div class="news-list-introduction"><p><span class="news-list-date">12. 10. 2026</span>
+  – Bratislava M. R. Štefánik Airport handled a record 3,693,231 passengers in the first nine months of 2026,
+  representing a 99% increase. <a href="/x/">More...</a></p></div></div></li>
+<li class="news-list-item"><h2 class="news-list-title">
+  <a href="/en/airport/press/latest-news/ryanair-girona/" class="news-list-title-link">Ryanair announces Girona</a></h2>
+  <div class="news-list-content"><div class="news-list-introduction"><p><span class="news-list-date">02. 11. 2026</span>
+  – Ryanair continues to expand its summer 2027 network from Bratislava. <a href="/y/">More...</a></p></div></div></li>
+<li class="news-list-item"><h2 class="news-list-title">
+  <a href="/en/airport/press/latest-news/old-passenger-news/" class="news-list-title-link">Old passenger news</a></h2>
+  <div class="news-list-content"><div class="news-list-introduction"><p><span class="news-list-date">11. 05. 2026</span>
+  – Passenger traffic records keep falling. <a href="/z/">More...</a></p></div></div></li>
+</ul>
+"""
+
+ARTICLE_HTML = """
+<div class="news-article main-article">
+<p>11. 11. 2026 – Ten months, ten historic records. Each of the first ten months of the year has recorded the
+highest passenger volume for that particular month in the airport’s 75-year history.</p>
+<p></p>
+<p>October was no exception, with the airport welcoming a record 389,568 passengers, representing a remarkable
+100% increase compared to October 2025.</p>
+<p>“During October, we surpassed the historic milestone of four million passengers for the first time ever. In the
+first ten months of 2026 alone, we handled 4,082,799 passengers – a year-on-year increase of 99%.”</p>
+</div>
+"""
+
+
+def test_teaser_without_a_figure_is_selected_for_a_full_read():
+    items = listing_items(LISTING_HTML)
+    assert [i.published_date for i in items] == ["11. 11. 2026", "12. 10. 2026", "02. 11. 2026", "11. 05. 2026"]
+    assert items[0].article_url.endswith("-doubles-in-october-2026/")
+    assert items[0].article_url.startswith("https://www.bts.aero/")
+    wanted = items_needing_full_article(items, today=date(2026, 11, 25))
+    # not: the 12 Oct teaser (has a total), the Ryanair one (nothing about passengers), the May one (too old)
+    assert [i.published_date for i in wanted] == ["11. 11. 2026"]
+
+
+def test_article_paragraph_gives_the_monthly_figure_despite_a_ytd_opening():
+    item = listing_items(LISTING_HTML)[0]
+    rec = parse_article(ARTICLE_HTML, item)
+    assert (rec.passengers_mentioned, rec.yoy_pct_mentioned, rec.inferred_month, rec.data_year) == (
+        389_568, 100.0, 10, 2026)
+    assert rec.article_url == item.article_url
+
+
+def test_article_without_a_single_month_adds_nothing():
+    item = listing_items(LISTING_HTML)[0]
+    html = "<div class='news-article'><p>The airport handled 120,345 passengers in the first half of the year.</p></div>"
+    assert parse_article(html, item) is None

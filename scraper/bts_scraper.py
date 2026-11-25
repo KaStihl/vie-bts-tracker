@@ -31,7 +31,9 @@ yearly totals, which IS structured and fully reliable.
 import re
 import time
 from dataclasses import dataclass, asdict
+from datetime import date
 from typing import Optional
+from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
@@ -269,6 +271,94 @@ def parse_news_page(html: str, url: str) -> list[BtsCandidateRecord]:
     return records
 
 
+ARTICLE_LOOKBACK_DAYS = 120  # only recent releases are worth opening in full (older ones are already stored)
+
+
+@dataclass
+class ListingItem:
+    published_date: str   # DD. MM. YYYY as shown on the site
+    title: str
+    teaser: str
+    article_url: str
+
+
+def _published_on(published_day_month_year: str) -> date:
+    d, m, y = (int(p) for p in re.findall(r"\d+", published_day_month_year)[:3])
+    return date(y, m, d)
+
+
+def listing_items(html: str, base_url: str = BASE) -> list[ListingItem]:
+    """Items of a news listing page, with the link to the full article."""
+    soup = BeautifulSoup(html, "html.parser")
+    items: list[ListingItem] = []
+    for li in soup.select("li.news-list-item"):
+        link = li.select_one("a.news-list-title-link")
+        date_tag = li.select_one(".news-list-date")
+        intro = li.select_one(".news-list-introduction")
+        if not (link and date_tag and link.get("href")):
+            continue
+        teaser = re.sub(r"\s+", " ", intro.get_text(" ", strip=True)) if intro else ""
+        teaser = re.split(r"More\.\.\.", teaser, maxsplit=1)[0]
+        teaser = re.sub(r"^\s*" + re.escape(date_tag.get_text(strip=True)) + r"\s*[–-]?\s*", "", teaser)
+        items.append(ListingItem(
+            published_date=date_tag.get_text(strip=True),
+            title=link.get_text(strip=True),
+            teaser=teaser,
+            article_url=urljoin(base_url, link["href"]),
+        ))
+    return items
+
+
+def items_needing_full_article(items: list[ListingItem], today: Optional[date] = None) -> list[ListingItem]:
+    """Recent releases about passenger traffic whose teaser carries no usable figure.
+
+    The listing shows only the first paragraph. For some releases (e.g. 11 Nov 2026,
+    "Ten months, ten historic records") the number sits further down the article, so
+    the teaser-only parser silently missed the whole month."""
+    today = today or date.today()
+    wanted = []
+    for it in items:
+        if extract_monthly_figure(it.teaser) or extract_cumulative_figure(it.teaser):
+            continue  # the teaser already gave a figure (or a total the db can derive from)
+        if not PASSENGER_NEAR_RE.search(it.title + " " + it.teaser):
+            continue
+        try:
+            age = (today - _published_on(it.published_date)).days
+        except (ValueError, IndexError):
+            continue
+        if 0 <= age <= ARTICLE_LOOKBACK_DAYS:
+            wanted.append(it)
+    return wanted
+
+
+def parse_article(html: str, item: ListingItem) -> Optional[BtsCandidateRecord]:
+    """First exact monthly passenger figure in the article body.
+
+    Paragraphs are judged one by one: the opening paragraph often talks about the
+    year to date ("first ten months"), which would make a whole-text check reject
+    the monthly figure in the next paragraph. A figure is only accepted when its
+    paragraph names exactly one month, so an unrelated article cannot add a row."""
+    soup = BeautifulSoup(html, "html.parser")
+    body = soup.select_one(".news-article") or soup
+    for p in body.find_all("p"):
+        text = re.sub(r"\s+", " ", p.get_text(" ", strip=True))
+        figure = extract_monthly_figure(text)
+        if figure is None or figure.approximate or figure.month is None:
+            continue
+        return BtsCandidateRecord(
+            airport_code="BTS",
+            published_date=item.published_date,
+            title=item.title[:80],
+            passengers_mentioned=figure.passengers,
+            yoy_pct_mentioned=figure.yoy_pct,
+            article_url=item.article_url,
+            context_sentence=text[:300],
+            inferred_month=figure.month,
+            data_year=data_year(figure.month, item.published_date),
+        )
+    return None
+
+
 def scrape_news_candidates(year: int = 2026, max_pages: int = 4) -> list[BtsCandidateRecord]:
     session = make_session()
     candidates: list[BtsCandidateRecord] = []
@@ -276,7 +366,15 @@ def scrape_news_candidates(year: int = 2026, max_pages: int = 4) -> list[BtsCand
 
     for page in range(1, max_pages + 1):
         url = f"{BASE}?page={page}&year={year}"
-        page_records = parse_news_page(fetch(url, session), url)
+        html = fetch(url, session)
+        page_records = parse_news_page(html, url)
+
+        for item in items_needing_full_article(listing_items(html, url)):
+            time.sleep(1)
+            record = parse_article(fetch(item.article_url, session), item)
+            if record is not None:
+                page_records.append(record)
+
         new = [r for r in page_records if (r.published_date, r.passengers_mentioned) not in seen]
         for r in new:
             seen.add((r.published_date, r.passengers_mentioned))
