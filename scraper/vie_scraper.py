@@ -22,7 +22,9 @@ counts (quarterly / annual business results) are returned as unparsed.
 
 import re
 from dataclasses import dataclass, asdict
+from datetime import date, timedelta
 from typing import Optional
+from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
@@ -136,9 +138,92 @@ def parse(html: str) -> tuple[list[VieMonthlyRecord], list[str]]:
     return list(records.values()), unparsed
 
 
+# --- results releases ("Flughafen Wien AG in Q1-3/2026: ...") -------------------------------------------------
+# From autumn 2026 the airport put the October figures only into its nine-month results release; no separate
+# "October 2026 Traffic Results" headline exists, so the monthly list above has no October. The release article
+# itself carries the month in plain sentences:
+#   "Passenger volume at Vienna Airport in the month of October 2026 equalled 2,827,597 travellers, a drop of 7.7%
+#    from the previous year."
+#   "In the month of October 2026, the Flughafen Wien Group (Vienna Airport, Malta Airport and Kosice Airport)
+#    handled a total of 3,957,927 passengers (-3.3% vs. October 2025)."
+_MONTH_NAMES = "January|February|March|April|May|June|July|August|September|October|November|December"
+RELEASE_VIE_RE = re.compile(
+    r"Passenger volume at Vienna Airport in the month of (?P<month>" + _MONTH_NAMES + r")\s+(?P<year>\d{4})\s+equalled\s+"
+    + NUM + r"\s+travellers,\s+a\s+(?P<word>drop|decline|decrease|fall|increase|growth|rise|gain)\s+of\s+(?P<pct>[\d.]+)\s*%",
+    re.IGNORECASE)
+RELEASE_GROUP_RE = re.compile(
+    r"In the month of (?P<month>" + _MONTH_NAMES + r")\s+(?P<year>\d{4}),\s+the\s+" + GROUP_NAME + r"\s*\([^)]*\)\s*handled a total of\s+"
+    + NUM + r"\s+passengers\s*\(\s*(?P<pct>[+\-−]?[\d.]+)\s*%", re.IGNORECASE)
+_NEGATIVE = {"drop", "decline", "decrease", "fall"}
+RELEASE_MAX_AGE_DAYS = 120          # only look into recent releases: a release is useful right after it appears
+
+
+def parse_results_release(text: str, url: str) -> Optional[VieMonthlyRecord]:
+    """The month described in the plain sentences of a results release, or None."""
+    text = re.sub(r"\s+", " ", text)
+    vm = RELEASE_VIE_RE.search(text)
+    if not vm:
+        return None
+    passengers = int(vm.group(3).replace(",", ""))
+    pct = float(vm.group("pct"))
+    yoy = -pct if vm.group("word").lower() in _NEGATIVE else pct
+    month, year = MONTHS[vm.group("month").lower()], int(vm.group("year"))
+    group_passengers = group_yoy = None
+    gm = RELEASE_GROUP_RE.search(text)
+    if gm and MONTHS[gm.group("month").lower()] == month and int(gm.group("year")) == year:
+        group_passengers = int(gm.group(3).replace(",", ""))
+        group_yoy = _pct(gm.group("pct"))
+    if group_passengers is not None and not (0 < passengers < group_passengers):
+        return None                  # Vienna Airport is always a strict subset of the Group
+    return VieMonthlyRecord(
+        airport_code="VIE", year=year, month=month, passengers=passengers, yoy_change_pct=yoy,
+        group_passengers=group_passengers, group_yoy_pct=group_yoy, source_url=url,
+        raw_headline=f"{vm.group('month')} {year} (from the results release): {passengers:,} passengers at Vienna Airport")
+
+
+def results_release_links(html: str, today: Optional[date] = None, max_age_days: int = RELEASE_MAX_AGE_DAYS) -> list[str]:
+    """Links of recent list items that are NOT exact monthly headlines (quarterly results releases)."""
+    today = today or date.today()
+    soup = BeautifulSoup(html, "html.parser")
+    links: list[str] = []
+    for a in soup.find_all("a", href=True):
+        if "news_beitrag_id" not in a["href"]:
+            continue
+        node, text = a, ""
+        for _ in range(6):                       # climb to the list item that holds date + headline
+            node = node.parent
+            if node is None:
+                break
+            text = re.sub(r"\s+", " ", node.get_text(" ", strip=True))
+            if "IR-Traffic results" in text:
+                break
+        m = re.search(r"(\d{2})/(\d{2})/(\d{4})\s*\|\s*IR-Traffic results\s*(.+?)(?:more details|$)", text, re.IGNORECASE)
+        if not m:
+            continue
+        item_date = date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        if today - item_date > timedelta(days=max_age_days) or parse_headline(m.group(4).strip()) is not None:
+            continue
+        links.append(urljoin(URL, a["href"]))
+    return list(dict.fromkeys(links))
+
+
 def scrape() -> tuple[list[dict], list[str]]:
     html = fetch_html()
     records, unparsed = parse(html)
+    have = {(r.year, r.month) for r in records}
+    session = make_session()
+    for link in results_release_links(html):
+        try:
+            resp = session.get(link, timeout=30)
+            resp.encoding = "utf-8"
+            rec = parse_results_release(BeautifulSoup(resp.text, "html.parser").get_text(" ", strip=True), link)
+        except Exception as exc:                  # a release that cannot be read must not stop the rest
+            print(f"  (results release not read: {link}: {exc})")
+            continue
+        if rec and (rec.year, rec.month) not in have:
+            records.append(rec)
+            have.add((rec.year, rec.month))
+            print(f"  month from results release: {rec.year}-{rec.month:02d} {rec.passengers:,}")
     return [asdict(r) for r in records], unparsed
 
 
