@@ -171,7 +171,7 @@ def test_page_parser_finds_the_total_with_data_year():
 # --- releases whose monthly figure is below the first paragraph (11 Nov 2026) -------------------
 from datetime import date
 
-from scraper.bts_scraper import items_needing_full_article, listing_items, parse_article
+from scraper.bts_scraper import ListingItem, items_needing_full_article, listing_items, parse_article
 
 LISTING_HTML = """
 <ul>
@@ -234,3 +234,36 @@ def test_article_without_a_single_month_adds_nothing():
     item = listing_items(LISTING_HTML)[0]
     html = "<div class='news-article'><p>The airport handled 120,345 passengers in the first half of the year.</p></div>"
     assert parse_article(html, item) is None
+
+
+# --- regression: the 24 Aug 2026 milestone release must not become "August 2025" ----------------
+MILESTONE_ITEM = ListingItem(
+    published_date="24. 08. 2026",
+    title="Bratislava Airport surpasses the 3 million passenger milestone for the first time",
+    teaser="", article_url="https://www.bts.aero/x/",
+)
+MILESTONE_HTML = """
+<div class="news-article">
+<p>The airport’s previous annual passenger record was set last year, when it handled a total of 2,438,215
+passengers. This figure was already surpassed in early August 2026, and today the airport has reached the
+three-million passenger milestone for the first time.</p>
+</div>
+"""
+
+
+def test_previous_annual_record_is_not_a_monthly_figure():
+    assert parse_article(MILESTONE_HTML, MILESTONE_ITEM) is None
+
+
+def test_period_far_from_the_publication_date_is_rejected_even_without_prior_period_words():
+    # same wording minus "previous ... last year": still 12 months back (Aug 2025 for an Aug 2026 release)
+    html = ("<div class='news-article'><p>The airport handled a total of 2,438,215 passengers, surpassed "
+            "in early August.</p></div>")
+    assert parse_article(html, MILESTONE_ITEM) is None
+
+
+def test_genuine_previous_month_still_accepted():
+    item = ListingItem("16. 09. 2025", "Airport Records Historic Passenger Numbers", "", "https://x/")
+    html = "<div class='news-article'><p>During August, airport staff handled a total of 355,658 passengers.</p></div>"
+    rec = parse_article(html, item)
+    assert (rec.passengers_mentioned, rec.inferred_month, rec.data_year) == (355_658, 8, 2025)

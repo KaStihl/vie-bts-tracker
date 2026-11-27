@@ -331,19 +331,50 @@ def items_needing_full_article(items: list[ListingItem], today: Optional[date] =
     return wanted
 
 
+# A sentence whose passenger count comes AFTER words like these is about an earlier period
+# ("The previous annual record was set last year, when it handled a total of 2,438,215 passengers").
+PRIOR_PERIOD_RE = re.compile(r"last year|previous|previously|annual|all[- ]time|\bin\s+20\d{2}\b", re.IGNORECASE)
+MAX_MONTHS_BACK = 3  # a monthly release describes the month just ended, a few months back at most
+
+
+def _count_is_about_an_earlier_period(text: str, passengers: int) -> bool:
+    """True when, in the sentence that holds the count, a prior-period phrase precedes it."""
+    for sentence in re.split(r"(?<=[.!?])\s+", text):
+        for m in COUNT_RE.finditer(sentence):
+            if int(re.sub(r"[,  ]", "", m.group(1))) == passengers:
+                return bool(PRIOR_PERIOD_RE.search(sentence[: m.start()]))
+    return False
+
+
+def _months_back(published_day_month_year: str, data_year_: int, month: int) -> int:
+    parts = re.findall(r"\d+", published_day_month_year)
+    return (int(parts[2]) * 12 + int(parts[1])) - (data_year_ * 12 + month)
+
+
 def parse_article(html: str, item: ListingItem) -> Optional[BtsCandidateRecord]:
     """First exact monthly passenger figure in the article body.
 
     Paragraphs are judged one by one: the opening paragraph often talks about the
     year to date ("first ten months"), which would make a whole-text check reject
-    the monthly figure in the next paragraph. A figure is only accepted when its
-    paragraph names exactly one month, so an unrelated article cannot add a row."""
+    the monthly figure in the next paragraph. Because the whole article is searched
+    (not just its lead), a figure is only accepted when
+      * its paragraph names exactly one month,
+      * the count is not introduced as an earlier period's ("previous record ... last year"), and
+      * the month it resolves to ended 1-3 months before publication.
+    Without these, the 24 Aug 2026 milestone release ("previous annual record ... 2,438,215
+    ... surpassed in early August 2026") was stored as August 2025 and overwrote the real
+    355,658."""
     soup = BeautifulSoup(html, "html.parser")
     body = soup.select_one(".news-article") or soup
     for p in body.find_all("p"):
         text = re.sub(r"\s+", " ", p.get_text(" ", strip=True))
         figure = extract_monthly_figure(text)
         if figure is None or figure.approximate or figure.month is None:
+            continue
+        if _count_is_about_an_earlier_period(text, figure.passengers):
+            continue
+        if not 1 <= _months_back(item.published_date, data_year(figure.month, item.published_date),
+                                 figure.month) <= MAX_MONTHS_BACK:
             continue
         return BtsCandidateRecord(
             airport_code="BTS",
